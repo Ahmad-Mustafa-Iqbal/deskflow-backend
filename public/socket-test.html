@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>DeskFlow Socket.IO Test Client</title>
+  <script src="/socket.io/socket.io.js"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 900px; margin: 24px auto; padding: 0 16px; background: #f8fafc; color: #0f172a; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+    input, button { padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px; }
+    button { background: #2563eb; color: #fff; border: none; cursor: pointer; }
+    button.secondary { background: #475569; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    #log { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 6px; height: 280px; overflow-y: auto; font-family: monospace; font-size: 13px; white-space: pre-wrap; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #e2e8f0; }
+    .badge.ok { background: #dcfce7; color: #166534; }
+  </style>
+</head>
+<body>
+  <h2>DeskFlow Real-Time Socket.IO Tester</h2>
+
+  <div class="card">
+    <div class="row">
+      <input id="email" type="email" placeholder="Email (e.g. customer1@acme.com)" style="flex: 1" />
+      <input id="password" type="password" value="Password123!" placeholder="Password" />
+      <button id="loginBtn">1. Login &amp; Connect</button>
+      <button id="disconnectBtn" class="secondary" disabled>Disconnect</button>
+      <button id="rejoinBtn" class="secondary" disabled>Rejoin &amp; Snapshot</button>
+    </div>
+    <div>
+      Status: <span id="statusBadge" class="badge">Disconnected</span>
+      User: <span id="userInfo">-</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <strong>Online Agents in Tenant:</strong>
+    <span id="onlineAgents">None</span>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <input id="ticketId" type="text" placeholder="Ticket ID" style="flex: 1" />
+      <button id="openTicketBtn" disabled>Open Ticket Room</button>
+      <button id="leaveTicketBtn" class="secondary" disabled>Leave Ticket Room</button>
+      <button id="typingBtn" class="secondary" disabled>Send Typing</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content: space-between; align-items: center;">
+      <strong>Event Log</strong>
+      <button id="clearLogBtn" class="secondary">Clear</button>
+    </div>
+    <div id="log"></div>
+  </div>
+
+  <script>
+    let socket = null;
+    const openTicketIds = new Set();
+
+    const logEl = document.getElementById('log');
+    const statusBadge = document.getElementById('statusBadge');
+    const userInfo = document.getElementById('userInfo');
+    const onlineAgentsEl = document.getElementById('onlineAgents');
+
+    function log(msg, data) {
+      const time = new Date().toLocaleTimeString();
+      const line = data ? `[${time}] ${msg} ${JSON.stringify(data)}` : `[${time}] ${msg}`;
+      logEl.textContent += line + '\n';
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function setConnectedUI(connected) {
+      document.getElementById('disconnectBtn').disabled = !connected;
+      document.getElementById('rejoinBtn').disabled = !connected;
+      document.getElementById('openTicketBtn').disabled = !connected;
+      document.getElementById('leaveTicketBtn').disabled = !connected;
+      document.getElementById('typingBtn').disabled = !connected;
+      statusBadge.textContent = connected ? 'Connected' : 'Disconnected';
+      statusBadge.className = connected ? 'badge ok' : 'badge';
+    }
+
+    document.getElementById('loginBtn').onclick = async () => {
+      const email = document.getElementById('email').value.trim();
+      const password = document.getElementById('password').value;
+      if (!email || !password) return alert('Enter email and password');
+
+      const res = await fetch('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        log('Login failed:', json);
+        return;
+      }
+
+      const { accessToken, user } = json.data;
+      userInfo.textContent = `${user.name} (${user.role}) | tenant=${user.tenantId}`;
+      log('Logged in as', { email: user.email, role: user.role, tenantId: user.tenantId });
+
+      if (socket) socket.disconnect();
+      socket = io({ auth: { token: accessToken } });
+
+      socket.on('connect', () => {
+        setConnectedUI(true);
+        log('Socket connected', { socketId: socket.id });
+        if (openTicketIds.size > 0) {
+          socket.emit('rooms:rejoin', { openTicketIds: Array.from(openTicketIds) }, (snapshot) => {
+            log('Auto-rejoin snapshot', snapshot);
+          });
+        }
+      });
+
+      socket.on('disconnect', (reason) => {
+        setConnectedUI(false);
+        log('Socket disconnected', { reason });
+      });
+
+      socket.on('connect_error', (err) => {
+        log('Socket connect_error', { message: err.message });
+      });
+
+      socket.on('agents:online', (data) => {
+        onlineAgentsEl.textContent = data.agents.length
+          ? data.agents.map((a) => `${a.name} (${a.email})`).join(', ')
+          : 'None';
+        log('Event agents:online', data);
+      });
+
+      socket.on('ticket:created', (data) => log('Event ticket:created', data));
+      socket.on('ticket:updated', (data) => log('Event ticket:updated', data));
+      socket.on('comment:added', (data) => log('Event comment:added', data));
+      socket.on('ticket:typing', (data) => log('Event ticket:typing', data));
+    };
+
+    document.getElementById('disconnectBtn').onclick = () => {
+      if (socket) socket.disconnect();
+    };
+
+    document.getElementById('rejoinBtn').onclick = () => {
+      if (!socket) return;
+      socket.emit('rooms:rejoin', { openTicketIds: Array.from(openTicketIds) }, (snapshot) => {
+        log('Manual rooms:rejoin snapshot', snapshot);
+      });
+    };
+
+    document.getElementById('openTicketBtn').onclick = () => {
+      const ticketId = document.getElementById('ticketId').value.trim();
+      if (!ticketId || !socket) return;
+      socket.emit('ticket:open', { ticketId }, (ack) => {
+        if (ack?.ok) openTicketIds.add(ticketId);
+        log('Ack ticket:open', ack);
+      });
+    };
+
+    document.getElementById('leaveTicketBtn').onclick = () => {
+      const ticketId = document.getElementById('ticketId').value.trim();
+      if (!ticketId || !socket) return;
+      socket.emit('ticket:leave', { ticketId });
+      openTicketIds.delete(ticketId);
+      log('Left ticket room', { ticketId });
+    };
+
+    document.getElementById('typingBtn').onclick = () => {
+      const ticketId = document.getElementById('ticketId').value.trim();
+      if (!ticketId || !socket) return;
+      socket.emit('ticket:typing', { ticketId, isTyping: true });
+      log('Sent ticket:typing', { ticketId });
+    };
+
+    document.getElementById('clearLogBtn').onclick = () => {
+      logEl.textContent = '';
+    };
+  </script>
+</body>
+</html>
